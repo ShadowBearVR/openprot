@@ -96,14 +96,19 @@ pub fn run<B>(wg: u32, irq_signals: Signals, buses: &mut [Bus<B>]) -> !
 where
     B: I2c<SevenBitAddress> + I2cSlaveBuffer<SevenBitAddress> + I2cSlaveEvent + I2cBusRecovery,
 {
-    for bus in buses.iter() {
+    for (idx, bus) in buses.iter().enumerate() {
         if let Err(_) =
             syscall::wait_group_add(wg, bus.channel, Signals::READABLE, bus.channel as usize)
         {
             pw_log::error!("wait_group_add bus channel failed");
         }
         if let Some(irq) = bus.irq {
-            if let Err(_) = syscall::wait_group_add(wg, irq, irq_signals, irq as usize) {
+            let already_added = buses
+                .get(..idx)
+                .is_some_and(|prev| prev.iter().any(|b| b.irq == Some(irq)));
+            if !already_added
+                && syscall::wait_group_add(wg, irq, irq_signals, irq as usize).is_err()
+            {
                 pw_log::error!("wait_group_add irq failed");
             }
         }
@@ -124,7 +129,9 @@ where
         if w.pending_signals.intersects(irq_signals) {
             let irq = w.user_data as u32;
             let acked = w.pending_signals & irq_signals;
-            if let Some(bus) = buses.iter_mut().find(|b| b.irq == Some(irq)) {
+            let mut serviced = false;
+            for bus in buses.iter_mut().filter(|b| b.irq == Some(irq)) {
+                serviced = true;
                 // Service the controller even with no client listening: a master
                 // write leaves I2CM14 latched, holding the shared IRQ line
                 // asserted, and only the driver clears it. Skipping this makes
@@ -175,9 +182,6 @@ where
                         }
                     }
                 }
-                if let Err(_) = syscall::interrupt_ack(irq, acked) {
-                    pw_log::error!("interrupt_ack failed");
-                }
                 // Wake client on data events (DataReceived with bytes) or transaction
                 // boundaries (Stop). ReadRequest without data is deferred (post-demo).
                 let should_wake =
@@ -188,6 +192,9 @@ where
                         pw_log::error!("object_set_peer_user_signal failed");
                     }
                 }
+            }
+            if serviced && syscall::interrupt_ack(irq, acked).is_err() {
+                pw_log::error!("interrupt_ack failed");
             }
             continue;
         }
