@@ -214,9 +214,20 @@ pub struct MctpRequesterTransport<'s, C: MctpClient> {
 }
 
 impl<'s, C: MctpClient> MctpRequesterTransport<'s, C> {
-    /// Open a request channel to `remote_eid` on `stack`.
+    /// Open a request channel to `remote_eid` on `stack` with no receive
+    /// timeout (waits indefinitely).
     pub fn new(stack: &'s Stack<C>, remote_eid: u8) -> PalResult<Self> {
-        let channel = stack.req(remote_eid, 0).map_err(|e| {
+        Self::new_with_timeout(stack, remote_eid, 0)
+    }
+
+    /// Open a request channel to `remote_eid` on `stack` with a receive
+    /// timeout of `timeout_millis` (`0` waits indefinitely).
+    pub fn new_with_timeout(
+        stack: &'s Stack<C>,
+        remote_eid: u8,
+        timeout_millis: u32,
+    ) -> PalResult<Self> {
+        let channel = stack.req(remote_eid, timeout_millis).map_err(|e| {
             pw_log::error!("MctpRequesterTransport: req failed: {}", e.code as u32);
             ERR_LISTEN
         })?;
@@ -237,5 +248,73 @@ impl<C: MctpClient> RequesterTransport for MctpRequesterTransport<'_, C> {
             return Err(ERR_MSG_TYPE);
         }
         Ok(payload.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+    use openprot_mctp_api::{Handle, MctpError, RecvMetadata};
+
+    struct StubClient<'a> {
+        last_timeout: &'a Cell<Option<u32>>,
+    }
+
+    impl MctpClient for StubClient<'_> {
+        fn req(&self, _eid: u8) -> Result<Handle, MctpError> {
+            Ok(Handle(1))
+        }
+        fn listener(&self, _msg_type: u8) -> Result<Handle, MctpError> {
+            Ok(Handle(2))
+        }
+        fn get_eid(&self) -> u8 {
+            0x10
+        }
+        fn set_eid(&self, _eid: u8) -> Result<(), MctpError> {
+            Ok(())
+        }
+        fn recv(
+            &self,
+            _handle: Handle,
+            timeout_millis: u32,
+            buf: &mut [u8],
+        ) -> Result<RecvMetadata, MctpError> {
+            self.last_timeout.set(Some(timeout_millis));
+            buf[0] = 0x12;
+            Ok(RecvMetadata {
+                msg_type: MCTP_MSG_TYPE_SPDM,
+                msg_ic: false,
+                msg_tag: 0,
+                remote_eid: 0x20,
+                payload_size: 1,
+            })
+        }
+        fn send(
+            &self,
+            _handle: Option<Handle>,
+            _msg_type: u8,
+            _eid: Option<u8>,
+            _tag: Option<u8>,
+            _integrity_check: bool,
+            _buf: &[u8],
+        ) -> Result<u8, MctpError> {
+            Ok(0)
+        }
+        fn drop_handle(&self, _handle: Handle) {}
+    }
+
+    #[test]
+    fn requester_forwards_configured_timeout() {
+        let last_timeout = Cell::new(None);
+        let stack = Stack::new(StubClient {
+            last_timeout: &last_timeout,
+        });
+        let mut transport =
+            MctpRequesterTransport::new_with_timeout(&stack, 0x20, 2500).expect("req");
+        let mut buf = [0u8; 8];
+        transport.send(&[0x12]).expect("send");
+        assert_eq!(transport.recv(&mut buf), Ok(1));
+        assert_eq!(last_timeout.get(), Some(2500));
     }
 }
