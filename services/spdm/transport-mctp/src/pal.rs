@@ -60,12 +60,16 @@ pub const ERR_MSG_TYPE: PalErrorCode = mctp_err(0x0003);
 pub const ERR_SEND: PalErrorCode = mctp_err(0x0004);
 /// A previous `Io` (or the listener) is still borrowed.
 pub const ERR_BUSY: PalErrorCode = mctp_err(0x0005);
+/// Received a request from an unexpected MCTP endpoint ID.
+pub const ERR_UNEXPECTED_PEER: PalErrorCode = mctp_err(0x0006);
 
 /// MCTP-backed [`SpdmPalIoTransport`] for a responder.
 pub struct MctpPalTransport<'s, C: MctpClient> {
     listener: RefCell<StackListener<'s, C>>,
     /// The listener for secured messages, if the transport carries them.
     secured: Option<StackListener<'s, C>>,
+    /// If set, only requests from this MCTP EID are accepted.
+    expected_remote_eid: Option<u8>,
     rx: RefCell<[u8; MCTP_PAL_MTU]>,
 }
 
@@ -80,8 +84,18 @@ impl<'s, C: MctpClient> MctpPalTransport<'s, C> {
         Ok(Self {
             listener: RefCell::new(listener),
             secured: None,
+            expected_remote_eid: None,
             rx: RefCell::new([0u8; MCTP_PAL_MTU]),
         })
+    }
+
+    /// Restrict this responder to requests from `remote_eid`.
+    ///
+    /// Requests from any other endpoint fail with [`ERR_UNEXPECTED_PEER`] and
+    /// their response channel is dropped without sending a reply.
+    pub fn with_expected_eid(mut self, remote_eid: u8) -> Self {
+        self.expected_remote_eid = Some(remote_eid);
+        self
     }
 
     /// Register an SPDM listener and a secured message listener on `stack`.
@@ -168,6 +182,12 @@ impl<'s, C: MctpClient> SpdmPalIoTransport for MctpPalTransport<'s, C> {
             None => listener.recv(&mut *rx),
         }
         .map_err(|_| ERR_RECV)?;
+        if self
+            .expected_remote_eid
+            .is_some_and(|expected| meta.remote_eid != expected)
+        {
+            return Err(ERR_UNEXPECTED_PEER);
+        }
         let kind = match meta.msg_type {
             MCTP_MSG_TYPE_SPDM => SpdmPalIoKind::Message,
             MCTP_MSG_TYPE_SECURED_SPDM if self.secured.is_some() => SpdmPalIoKind::SecuredMessage,
@@ -237,5 +257,77 @@ impl<C: MctpClient> RequesterTransport for MctpRequesterTransport<'_, C> {
             return Err(ERR_MSG_TYPE);
         }
         Ok(payload.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openprot_mctp_api::{Handle, MctpError, RecvMetadata};
+
+    struct StubClient {
+        remote_eid: u8,
+    }
+
+    impl MctpClient for StubClient {
+        fn req(&self, _eid: u8) -> Result<Handle, MctpError> {
+            Ok(Handle(1))
+        }
+        fn listener(&self, _msg_type: u8) -> Result<Handle, MctpError> {
+            Ok(Handle(2))
+        }
+        fn get_eid(&self) -> u8 {
+            0x10
+        }
+        fn set_eid(&self, _eid: u8) -> Result<(), MctpError> {
+            Ok(())
+        }
+        fn recv(
+            &self,
+            _handle: Handle,
+            _timeout_millis: u32,
+            buf: &mut [u8],
+        ) -> Result<RecvMetadata, MctpError> {
+            buf[0] = 0x12;
+            buf[1] = 0x84;
+            Ok(RecvMetadata {
+                msg_type: MCTP_MSG_TYPE_SPDM,
+                msg_ic: false,
+                msg_tag: 0,
+                remote_eid: self.remote_eid,
+                payload_size: 2,
+            })
+        }
+        fn send(
+            &self,
+            _handle: Option<Handle>,
+            _msg_type: u8,
+            _eid: Option<u8>,
+            _tag: Option<u8>,
+            _integrity_check: bool,
+            _buf: &[u8],
+        ) -> Result<u8, MctpError> {
+            Ok(0)
+        }
+        fn drop_handle(&self, _handle: Handle) {}
+    }
+
+    #[test]
+    fn rejects_unexpected_remote_eid() {
+        let stack = Stack::new(StubClient { remote_eid: 0x22 });
+        let transport = MctpPalTransport::new(&stack)
+            .expect("listener")
+            .with_expected_eid(0x20);
+        assert_eq!(transport.recv_request().err(), Some(ERR_UNEXPECTED_PEER));
+    }
+
+    #[test]
+    fn accepts_expected_remote_eid() {
+        let stack = Stack::new(StubClient { remote_eid: 0x20 });
+        let transport = MctpPalTransport::new(&stack)
+            .expect("listener")
+            .with_expected_eid(0x20);
+        let io = transport.recv_request().expect("accepted");
+        assert_eq!(io.request(), &[0x12, 0x84]);
     }
 }
