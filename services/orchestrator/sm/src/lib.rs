@@ -463,17 +463,26 @@ impl<const N: usize, const E: usize> Rot<N, E> {
     }
 
     /// Recovery is over for `failed` without success: gate per policy
-    /// (`Isolable`/`Cascading` skip; `Required` reports + latches `Locked`).
-    /// Shared by the retry-cap path (`Restored`, count exhausted) and the
-    /// platform's `RecoveryUnavailable` path, so the two can never diverge.
+    /// (`Isolable`/`Cascading` skip; `Required`, or gating the last remaining
+    /// component, reports + latches `Locked`). Shared by the retry-cap path
+    /// (`Restored`, count exhausted) and the platform's `RecoveryUnavailable`
+    /// path, so the two can never diverge.
     fn exhaust_recovery(&mut self, ctx: &mut Sink<E>, failed: ComponentId) -> Outcome {
+        let has_ungated = |statuses: &[ComponentStatus]| {
+            statuses
+                .iter()
+                .any(|s| s.lifecycle != ComponentLifecycle::Isolated)
+        };
         match self.gate_by_policy(ctx, failed) {
-            Gating::Gated => Outcome::Transition(State::PreSupervision),
-            // `Required`, or an unknown/missing id: report the component that
-            // forced the halt, then lock down. The report precedes the
-            // internal `Emit`, so it is actuated before the machine moves
-            // toward `Locked`.
-            Gating::NotGated => {
+            Gating::Gated if has_ungated(&self.statuses) => {
+                Outcome::Transition(State::PreSupervision)
+            }
+            // `Required`, an unknown/missing id, or every component is now
+            // gated (nothing left to walk): report the component that forced
+            // the halt, then lock down. The report precedes the internal
+            // `Emit`, so it is actuated before the machine moves toward
+            // `Locked`.
+            Gating::Gated | Gating::NotGated => {
                 ctx.emit(Effect::ReportRecoveryFailed(failed));
                 ctx.emit(Effect::Emit(Event::RecoveryFailed));
                 Outcome::Handled
