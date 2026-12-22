@@ -1887,6 +1887,28 @@ fn cascading_recovery_unavailable_cascades() {
     assert!(!effects.contains(&Effect::LatchLockdown));
 }
 
+/// If recovery exhaustion gates the last remaining ungated component in the
+/// chain, the machine latches `Locked` instead of stalling in `PreSupervision`.
+#[test]
+fn exhaust_recovery_all_gated_locks_down() {
+    let (effects, state) = drive(
+        chain(&[
+            (C0, ComponentAttrs::passive_cascading()),
+            (C1, ComponentAttrs::passive_isolable().with_depends_on(C0)),
+        ]),
+        &[
+            BOOT,
+            Event::VerificationFailed(C0),
+            Event::RecoveryUnavailable(C0),
+        ],
+    );
+    assert_eq!(state, State::Locked);
+    assert!(effects.contains(&Effect::ReportIsolated(C0)));
+    assert!(effects.contains(&Effect::ReportIsolated(C1)));
+    assert!(effects.contains(&Effect::ReportRecoveryFailed(C0)));
+    assert!(effects.contains(&Effect::LatchLockdown));
+}
+
 /// `RecoveryUnavailable` is authoritative and immediate: it exhausts recovery
 /// on the first event regardless of how high `max_retry` is, and never
 /// consults (or bumps) the retry count.
