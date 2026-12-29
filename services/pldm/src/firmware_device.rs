@@ -326,16 +326,17 @@ impl<'a, O: FdOps, Cr: MctpClient, Cq: MctpClient> FirmwareDevice<'a, O, Cr, Cq>
     ///
     /// A `timeout_millis` of `0` blocks indefinitely while idle.
     ///
-    /// `requester_timeout_millis` bounds how long each `send_request` call
-    /// (Phase 1) is allowed to wait for the UA's response to an FD-initiated
-    /// request. It is intentionally a separate value from `timeout_millis`:
-    /// reusing `timeout_millis` here would let a `0` (block indefinitely)
-    /// idle-timeout also apply to the wait for the UA's response, which could
-    /// block this call — and therefore Phase 2's responder poll — forever if
-    /// the UA never replies. A `requester_timeout_millis` of `0` still blocks
-    /// indefinitely if that behavior is desired; callers that want the
-    /// responder path to stay live even during a stalled FD-initiated
-    /// request should pass a bounded value instead.
+    /// `requester_timeout_millis` bounds the overall time each
+    /// [`MctpPldmTransport::send_request_serving`] call (Phase 1) waits for
+    /// the UA's response to an FD-initiated request. It stays separate from
+    /// `timeout_millis` so an idle `0` (block indefinitely) timeout does not
+    /// also make Phase 1 wait forever if the UA never replies. Inbound UA
+    /// commands are still answered while Phase 1 waits, and serving a command
+    /// does not restart this budget. If the budget expires, `run_until`
+    /// returns [`StoppedByError`](RunTerminusResult::StoppedByError) with a
+    /// timed-out MCTP error (unlike Phase 2's internal poll timeout while an
+    /// initiator is active, which is ignored). Pass `0` to wait indefinitely.
+    /// `should_continue` is not checked again until the call returns.
     ///
     /// `sink` receives [`FdEvent::UpdateRequested`] once per
     /// accepted `RequestUpdate` (the FD's only `Idle` → non-`Idle`
